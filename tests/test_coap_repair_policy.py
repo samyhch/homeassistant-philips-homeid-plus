@@ -12,9 +12,10 @@ COMPONENT = Path(__file__).resolve().parents[1] / "custom_components/philips_hom
 
 class LocalRepairPolicyTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        names = ("coap_policy", "coap_policy.const", "homeassistant",
+        names = ("coap_policy", "coap_policy.const", "homeassistant", "homeassistant.core",
                  "homeassistant.helpers", "homeassistant.helpers.issue_registry")
         modules = {name: ModuleType(name) for name in names}
+        modules["homeassistant.core"].callback = lambda callback: callback
         modules["coap_policy"].__path__ = [str(COMPONENT)]
         modules["coap_policy.const"].DOMAIN = "philips_homeid_plus"
         self.registry = SimpleNamespace(async_create_issue=Mock(), async_delete_issue=Mock(),
@@ -43,7 +44,10 @@ class LocalRepairPolicyTests(unittest.IsolatedAsyncioTestCase):
 
     def add_listener(self, callback):
         self.listeners.append(callback)
-        return Mock()
+        def unsubscribe():
+            if callback in self.listeners:
+                self.listeners.remove(callback)
+        return Mock(side_effect=unsubscribe)
 
     async def test_brief_recovery_cancels_repair_and_keeps_health_truthful(self):
         with patch.object(asyncio.get_running_loop(), "call_later") as later:
@@ -86,6 +90,29 @@ class LocalRepairPolicyTests(unittest.IsolatedAsyncioTestCase):
                 callback()
             later.return_value.cancel.assert_called_once()
             self.registry.async_create_issue.assert_not_called()
+
+    async def test_every_unload_callback_returns_none_and_clears_owned_state(self):
+        """HA treats any non-None cleanup result as an awaitable to schedule."""
+        with patch.object(asyncio.get_running_loop(), "call_later") as later:
+            self.transport.track_transport(self.hass, self.entry)
+            remove_transport_listener = self.transport.subscribe_transport(
+                self.hass, self.entry, Mock()
+            )
+            self.entry.async_on_unload(remove_transport_listener)
+            self.coordinator.last_update_success = False
+            self.listeners[0]()
+            later.assert_called_once()
+            for cleanup in self.cleanup:
+                self.assertIsNone(cleanup(), "unload callback returned a non-awaitable value")
+            self.assertEqual(self.listeners, [])
+            self.assertNotIn("one", self.hass.data["philips_homeid_plus_transport"])
+            self.assertNotIn("one", self.hass.data["philips_homeid_plus_transport_listeners"])
+            later.return_value.cancel.assert_called_once()
+            self.registry.async_create_issue.assert_not_called()
+            # Config-entry and entity unload may both run removal callbacks.
+            for cleanup in self.cleanup:
+                self.assertIsNone(cleanup())
+            later.return_value.cancel.assert_called_once()
 
     async def test_setup_failures_have_a_separate_persistent_threshold(self):
         with patch.object(self.repairs, "monotonic", side_effect=[100, 399, 400]):

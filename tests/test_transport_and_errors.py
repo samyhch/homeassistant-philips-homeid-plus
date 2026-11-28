@@ -20,9 +20,10 @@ def load(name):
 class HealthTests(unittest.TestCase):
     def setUp(self):
         modules = {name: ModuleType(name) for name in (
-            "health_test", "health_test.const", "homeassistant", "homeassistant.exceptions",
+            "health_test", "health_test.const", "homeassistant", "homeassistant.core", "homeassistant.exceptions",
             "homeassistant.helpers", "homeassistant.helpers.issue_registry")}
         modules["health_test.const"].DOMAIN = "philips_homeid_plus"
+        modules["homeassistant.core"].callback = lambda callback: callback
         modules["health_test"].__path__ = [str(COMPONENT)]
         modules["homeassistant.exceptions"].HomeAssistantError = lambda **kwargs: kwargs
         modules["homeassistant.helpers"].issue_registry = SimpleNamespace(

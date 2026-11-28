@@ -87,6 +87,9 @@ async def main():
         assert len(entities) == 2
         assert entities[0].native_value == 1
         assert await package.async_unload_entry(hass, entry)
+        # Backend unload alone does not dispatch ConfigEntry's registered
+        # cleanup callbacks. Exercise the actual HA dispatcher as well.
+        await entry._async_process_on_unload(hass)
         assert entry.entry_id not in hass.data["philips_homeid_plus"]
         assert forward.await_count == 1 and unload.await_count == 1
         api.close.assert_awaited_once()
