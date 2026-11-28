@@ -74,6 +74,7 @@ class BackendDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             modules[name] = ModuleType(name)
         modules["homeassistant.config_entries"].ConfigEntry = object
         modules["homeassistant.core"].HomeAssistant = object
+        modules["homeassistant.core"].callback = lambda function: function
         modules["homeassistant.const"].CONF_HOST = "host"
         modules["diagnostic_test.coordinator"].PhilipsHomeIDCoordinator = object
         constants = modules["diagnostic_test.const"]

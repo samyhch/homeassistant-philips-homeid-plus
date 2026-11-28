@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.7 — 2026-11-29
+
+- Fix an inherited transport unload callback which returned its removed
+  diagnostic dictionary. Home Assistant treats a non-None result as an
+  awaitable, leaving a reloaded entry in `failed_unload`. Cleanup now explicitly
+  returns None and uses event-loop callback annotations.
+- Exercise the actual Home Assistant config-entry unload-callback dispatcher
+  in the isolated compatibility smoke test, as well as the callback return
+  contract in unit tests. CoAP recovery and model support remain as in 0.1.6.
+
+Restart Home Assistant after installation, including when an entry is already
+in `failed_unload`. Keep existing entries and entity IDs.
+
 ## 0.1.6 — 2026-11-29
 
 - Bootstrap local CoAP devices from the first fresh packet of their single

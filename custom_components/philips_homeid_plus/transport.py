@@ -2,6 +2,8 @@
 import asyncio
 from datetime import datetime, timezone
 
+from homeassistant.core import callback
+
 from .const import DOMAIN
 
 LOCAL_REPAIR_DELAY = 300
@@ -12,6 +14,7 @@ def subscribe_transport(hass, entry, listener):
     listeners = hass.data.setdefault(DOMAIN + "_transport_listeners", {})
     listeners.setdefault(entry.entry_id, set()).add(listener)
 
+    @callback
     def unsubscribe():
         callbacks = listeners.get(entry.entry_id)
         if callbacks is not None:
@@ -60,12 +63,14 @@ def track_transport(hass, entry):
     repair_handle = None
     repair_reported = False
 
+    @callback
     def cancel_repair():
         nonlocal repair_handle
         if repair_handle is not None:
             repair_handle.cancel()
             repair_handle = None
 
+    @callback
     def report_persistent_local_failure():
         nonlocal repair_handle, repair_reported
         repair_handle = None
@@ -75,6 +80,7 @@ def track_transport(hass, entry):
             report_setup_issue(hass, entry, "local_unreachable")
             repair_reported = True
 
+    @callback
     def updated():
         nonlocal repair_handle, repair_reported
         success = getattr(coordinator, "last_update_success", None)
@@ -108,7 +114,13 @@ def track_transport(hass, entry):
         add_listener = getattr(coordinator, "async_add_listener", None)
         if add_listener:
             entry.async_on_unload(add_listener(updated))
-    entry.async_on_unload(lambda: states.pop(entry.entry_id, None))
+    @callback
+    def clear_transport():
+        # ConfigEntry awaits any non-None result from an unload callback.
+        # Do not return the removed diagnostic dictionary from pop().
+        states.pop(entry.entry_id, None)
+
+    entry.async_on_unload(clear_transport)
     entry.async_on_unload(cancel_repair)
 
 
