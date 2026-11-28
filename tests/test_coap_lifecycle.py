@@ -27,7 +27,13 @@ class CoAPLifecycleTests(unittest.IsolatedAsyncioTestCase):
         modules["homeassistant.core"].HomeAssistant = object
         modules["homeassistant.core"].callback = lambda callback: callback
         modules["homeassistant.exceptions"].ConfigEntryNotReady = RuntimeError
-        modules["coap_fixture.action_errors"].CoAPCommandClient = lambda client: client
+        class CommandClient:
+            def __init__(self, client):
+                self._client = client
+
+            def __getattr__(self, name):
+                return getattr(self._client, name)
+        modules["coap_fixture.action_errors"].CoAPCommandClient = CommandClient
         lifecycle = []
         async def observe(client):
             try:
@@ -36,6 +42,7 @@ class CoAPLifecycleTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 lifecycle.append("observer_closed")
         modules["coap_fixture.airpurifier.coap"].observe_status = observe
+        modules["coap_fixture.airpurifier.coap"].DEFAULT_MAX_AGE = 60
         with patch.dict(sys.modules, modules):
             module = load("coap_fixture.airpurifier.coordinator", "coordinator.py")
         async def shutdown():

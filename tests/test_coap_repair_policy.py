@@ -11,6 +11,23 @@ COMPONENT = Path(__file__).resolve().parents[1] / "custom_components/philips_hom
 
 
 class LocalRepairPolicyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sync_health_never_invents_a_fresh_status_timestamp(self):
+        self.coordinator.last_successful_update = None
+        self.coordinator.last_transport_success = "2026-11-29T00:00:00+00:00"
+        self.coordinator.has_fresh_status = False
+        self.transport.track_transport(self.hass, self.entry)
+        self.listeners[0]()
+        status = self.transport.transport_diagnostics(self.hass, self.entry)
+        self.assertTrue(status["available"])
+        self.assertIsNone(status["last_successful_update"])
+        self.assertFalse(status["has_fresh_status"])
+        self.assertEqual(status["last_transport_success"], self.coordinator.last_transport_success)
+        self.coordinator.last_successful_update = "2026-11-29T00:01:00+00:00"
+        self.coordinator.has_fresh_status = True
+        self.listeners[0]()
+        self.assertEqual(self.transport.transport_diagnostics(self.hass, self.entry)["last_successful_update"],
+                         self.coordinator.last_successful_update)
+
     def setUp(self):
         names = ("coap_policy", "coap_policy.const", "homeassistant", "homeassistant.core",
                  "homeassistant.helpers", "homeassistant.helpers.issue_registry")

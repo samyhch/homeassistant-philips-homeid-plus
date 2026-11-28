@@ -82,6 +82,11 @@ class PhilipsEntity(Entity):
         return self.coordinator.status is not None and getattr(self.coordinator, "last_update_success", None) is not False
 
     @property
+    def assumed_state(self) -> bool:
+        """Expose cached/quiet values without claiming a freshly observed state."""
+        return not getattr(self.coordinator, "has_fresh_status", True)
+
+    @property
     def _device_status(self) -> dict[str, Any]:
         """Return the status of the device."""
         return self.coordinator.status

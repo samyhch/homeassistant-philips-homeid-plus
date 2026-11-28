@@ -114,6 +114,68 @@ class SavedAccountFlowTests(unittest.IsolatedAsyncioTestCase):
         self.flow._discover_iot_devices = AsyncMock(return_value=[])
         self.flow.async_step_cloud_devices = AsyncMock(return_value={"type": "device_selection"})
 
+    def _stub_coap_setup(self):
+        """Stub deferred device imports while exercising the real setup step."""
+        client = SimpleNamespace(
+            get_status=AsyncMock(return_value=({"device_id": "existing-device"}, 60)),
+            shutdown=AsyncMock(),
+        )
+        create = AsyncMock(return_value=client)
+        names = (
+            "aioairctrl", "flow_test.airpurifier", "flow_test.airpurifier.const",
+            "flow_test.airpurifier.helpers", "flow_test.airpurifier.philips",
+        )
+        modules = {name: ModuleType(name) for name in names}
+        modules["aioairctrl"].CoAPClient = SimpleNamespace(create=create)
+        constants = modules["flow_test.airpurifier.const"]
+        constants.CONF_DEVICE_ID = "device_id"
+        constants.CONF_MODEL = "model"
+        constants.CONF_STATUS = "status"
+        constants.PhilipsApi = SimpleNamespace(WIFI_VERSION="wifi_version", DEVICE_ID="device_id")
+        helpers = modules["flow_test.airpurifier.helpers"]
+        helpers.extract_model = Mock(return_value="AC3360/11")
+        helpers.extract_name = Mock(return_value="Existing purifier")
+        modules["flow_test.airpurifier.philips"].model_to_class = {"AC3360/11": object()}
+        imports = patch.dict(sys.modules, modules)
+        imports.start()
+        self.addCleanup(imports.stop)
+        return create, client
+
+    async def test_manual_coap_known_effective_host_aborts_without_device_probe(self):
+        create, client = self._stub_coap_setup()
+        for data_host, options in (
+            ("192.0.2.10", {}),
+            ("192.0.2.9", {"host": "192.0.2.10"}),
+        ):
+            with self.subTest(options=options):
+                self.entries = [SimpleNamespace(
+                    data={"is_airpurifier_coap": True, "host": data_host},
+                    options=options,
+                )]
+                result = await self.flow.async_step_airpurifier_host({"host": "192.0.2.10"})
+                self.assertEqual(result, {"type": "abort", "reason": "already_configured"})
+                create.assert_not_called()
+                client.get_status.assert_not_called()
+                client.shutdown.assert_not_called()
+
+    async def test_manual_coap_probed_duplicate_retains_abort_and_closes_probe(self):
+        create, client = self._stub_coap_setup()
+        self.entries = []
+        self.flow.async_set_unique_id = AsyncMock()
+
+        class AbortFlow(Exception):
+            """Represent HA's ordinary already-configured flow termination."""
+
+        duplicate = AbortFlow("already_configured")
+        self.flow._abort_if_unique_id_configured = Mock(side_effect=duplicate)
+        with self.assertRaises(AbortFlow) as raised:
+            await self.flow.async_step_airpurifier_host({"host": "192.0.2.11"})
+        self.assertIs(raised.exception, duplicate)
+        create.assert_awaited_once_with("192.0.2.11")
+        client.get_status.assert_awaited_once()
+        client.shutdown.assert_awaited_once()
+        self.flow.async_set_unique_id.assert_awaited_once_with("airpurifier_existing-device")
+
     async def test_existing_login_routes_to_deduplicated_session_choice(self):
         result = await self.flow.async_step_cloud_email()
         self.assertEqual(result["step_id"], "saved_account")

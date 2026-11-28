@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.1.8 — 2026-11-29
+
+- Correct the silence policy from 0.1.6: some Philips firmware only pushes on
+  value changes, so even a quiet Observe registration is not proof of an
+  unreachable appliance. After a quiet interval, test the existing client with
+  a bounded CoAP sync exchange and renew Observe on the same client/socket.
+  Preserve availability if that exchange succeeds; hard recovery is reserved
+  for actual connection/probe errors. No appliance setting is written by a
+  liveness check.
+- Serialize the sync probe with control commands to protect the client's
+  encryption counter, without adding command replays.
+- Separate successful transport checks from fresh status packets. Cached or
+  quiet values are marked assumed; only a real packet advances the successful
+  status-update timestamp. Diagnostic attributes expose both timestamps and
+  freshness. Cached entries start after the initial successful sync without
+  requiring a change-only notification before loading their controls.
+- Abort a manual duplicate-host setup before opening another observation, and
+  preserve the normal already-configured result for duplicate device IDs.
+
+This follows the quiet-device behavior measured in the original integration:
+https://github.com/kongo09/philips-airpurifier-coap/pull/388 .
+
+Back up HA, install this release and restart Home Assistant. Keep existing
+entries. Model profiles, entity IDs and feeder commands are retained.
+
 ## 0.1.7 — 2026-11-29
 
 - Fix an inherited transport unload callback which returned its removed

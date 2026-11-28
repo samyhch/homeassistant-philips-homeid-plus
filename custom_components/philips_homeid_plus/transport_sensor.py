@@ -28,4 +28,7 @@ class ConnectionHealthSensor(SensorEntity):
     @property
     def extra_state_attributes(self):
         status = transport_diagnostics(self.hass, self.entry)
-        return {key: status[key] for key in ("transport", "last_successful_update")}
+        return {key: status[key] for key in (
+            "transport", "last_successful_update", "last_transport_success",
+            "has_fresh_status", "status_stale",
+        ) if key in status}
