@@ -1,7 +1,10 @@
 """Read-only transport health; never open a second connection or invent fallback."""
+import asyncio
 from datetime import datetime, timezone
 
 from .const import DOMAIN
+
+LOCAL_REPAIR_DELAY = 300
 
 
 def subscribe_transport(hass, entry, listener):
@@ -54,20 +57,46 @@ def track_transport(hass, entry):
              "available": None, "reason": "awaiting_update", "automatic_local_fallback": False}
     states = hass.data.setdefault(DOMAIN + "_transport", {})
     states[entry.entry_id] = state
+    repair_handle = None
+    repair_reported = False
+
+    def cancel_repair():
+        nonlocal repair_handle
+        if repair_handle is not None:
+            repair_handle.cancel()
+            repair_handle = None
+
+    def report_persistent_local_failure():
+        nonlocal repair_handle, repair_reported
+        repair_handle = None
+        if getattr(coordinator, "last_update_success", None) is False:
+            from .repair_helpers import report_setup_issue
+
+            report_setup_issue(hass, entry, "local_unreachable")
+            repair_reported = True
 
     def updated():
+        nonlocal repair_handle, repair_reported
         success = getattr(coordinator, "last_update_success", None)
         if success is None:
             return
         state["available"] = bool(success)
         state["reason"] = None if success else failure_reason(coordinator, state["transport"])
         if state["transport"] == "local_coap":
-            from .repair_helpers import clear_local_issue, report_setup_issue
+            from .repair_helpers import clear_local_issue
 
             if success:
+                cancel_repair()
+                repair_reported = False
                 clear_local_issue(hass, entry)
-            else:
-                report_setup_issue(hass, entry, "local_unreachable")
+            elif repair_handle is None and not repair_reported:
+                repair_handle = asyncio.get_running_loop().call_later(
+                    LOCAL_REPAIR_DELAY, report_persistent_local_failure
+                )
+            for key in ("reconnect_count", "retry_count", "last_max_age"):
+                value = getattr(coordinator, key, None)
+                if isinstance(value, (int, float)):
+                    state[key] = value
         if success:
             stamp = getattr(coordinator, "last_successful_update", None)
             state["last_successful_update"] = stamp or datetime.now(timezone.utc).isoformat()
@@ -80,6 +109,7 @@ def track_transport(hass, entry):
         if add_listener:
             entry.async_on_unload(add_listener(updated))
     entry.async_on_unload(lambda: states.pop(entry.entry_id, None))
+    entry.async_on_unload(cancel_repair)
 
 
 def transport_diagnostics(hass, entry):

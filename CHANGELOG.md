@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.1.6 — 2026-11-29
+
+- Bootstrap local CoAP devices from the first fresh packet of their single
+  observation instead of opening another status observation or trusting cached
+  configuration data as proof of connectivity.
+- Recover from ended, failed and stale observations with bounded connection and
+  response waits, one owned recovery worker, and capped retry backoff. Finish
+  the old observation before replacing its client context.
+- Use the advertised CoAP Max-Age for the missing-update watchdog. Preserve
+  availability during a requested reconnect until a real failure occurs;
+  stale or failed updates still make entities unavailable.
+- Show a connectivity Repair after five minutes of continuous runtime failure,
+  or repeated setup failures lasting at least five minutes. Clear it on a fresh
+  successful update. Brief recovery does not create a Repair.
+- Make observer/listener cleanup safe on repeated removal and entry reload.
+  Keep existing model support, entity IDs, cloud feeders and command semantics.
+
+Back up HA before upgrading and restart Home Assistant after installation.
+Do not delete or recreate device entries. To roll back, reinstall the previous
+integration build and restart HA; restore the matching configuration backup only
+if configuration or registry data also need recovery. No registry migration is
+introduced by this release.
+
 ## 0.1.5
 
 - View added, new and not-currently-listed devices from HomeID account Options.

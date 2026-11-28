@@ -1,4 +1,4 @@
-"""A reload must not leave an old CoAP observer or reconnect timer running."""
+"""A reload must stop the owned observation; retained timer cleanup is safe."""
 import asyncio
 import importlib.util
 from pathlib import Path
@@ -18,31 +18,33 @@ def load(name, filename):
 
 
 class CoAPLifecycleTests(unittest.IsolatedAsyncioTestCase):
-    async def test_shutdown_cancels_observer_reconnect_and_timer(self):
-        timer = load("coap_fixture.timer", "timer.py")
+    async def test_shutdown_awaits_observer_cleanup_before_closing_client(self):
         modules = {name: ModuleType(name) for name in (
             "aioairctrl", "homeassistant", "homeassistant.core", "homeassistant.exceptions", "coap_fixture",
-            "coap_fixture.airpurifier", "coap_fixture.action_errors")}
+            "coap_fixture.airpurifier", "coap_fixture.airpurifier.coap", "coap_fixture.action_errors")}
         modules["aioairctrl"].CoAPClient = object
         modules["homeassistant.core"].CALLBACK_TYPE = object
         modules["homeassistant.core"].HomeAssistant = object
         modules["homeassistant.core"].callback = lambda callback: callback
         modules["homeassistant.exceptions"].ConfigEntryNotReady = RuntimeError
         modules["coap_fixture.action_errors"].CoAPCommandClient = lambda client: client
-        modules["coap_fixture.airpurifier.timer"] = timer
+        lifecycle = []
+        async def observe(client):
+            try:
+                yield {"power": 1}, 60
+                await asyncio.Event().wait()
+            finally:
+                lifecycle.append("observer_closed")
+        modules["coap_fixture.airpurifier.coap"].observe_status = observe
         with patch.dict(sys.modules, modules):
             module = load("coap_fixture.airpurifier.coordinator", "coordinator.py")
-        client = SimpleNamespace(shutdown=AsyncMock())
+        async def shutdown():
+            lifecycle.append("client_closed")
+        client = SimpleNamespace(shutdown=AsyncMock(side_effect=shutdown))
         coordinator = module.Coordinator(None, client, "192.0.2.1", {})
-        observer = asyncio.create_task(asyncio.Event().wait())
-        reconnect = asyncio.create_task(asyncio.Event().wait())
-        coordinator._task = observer
-        coordinator._reconnect_task = reconnect
+        await coordinator.async_first_refresh()
         await coordinator.shutdown()
-        self.assertTrue(observer.cancelled())
-        self.assertTrue(reconnect.cancelled())
-        self.assertIsNone(coordinator._timer_disconnected._task)
-        self.assertEqual(coordinator._listeners, [])
+        self.assertEqual(lifecycle, ["observer_closed", "client_closed"])
         client.shutdown.assert_awaited_once()
 
     async def test_timer_shutdown_while_callback_is_running(self):
