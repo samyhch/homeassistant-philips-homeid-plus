@@ -104,7 +104,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         raise
     except ConfigEntryNotReady:
         if entry.data.get(CONF_IS_AIRPURIFIER_COAP):
-            report_setup_issue(hass, entry, "local_unreachable")
+            from .repair_helpers import report_coap_setup_failure
+
+            report_coap_setup_failure(hass, entry)
         raise
     if result:
         clear_setup_issues(hass, entry, keep_conflict=conflict)

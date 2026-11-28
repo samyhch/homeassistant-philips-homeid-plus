@@ -189,14 +189,23 @@ async def main():
     await coordinator.async_shutdown()
     # The actual CoAP coordinator must release its timer and observer on unload.
     coap = importlib.import_module(prefix + ".airpurifier.coordinator")
-    client = types.SimpleNamespace(get_status=AsyncMock(return_value=({"fixture": 1}, 60)), shutdown=AsyncMock())
-    coordinator = coap.Coordinator(hass, client, "192.0.2.1", None)
-    await coordinator.async_first_refresh()
-    assert coordinator.last_update_success
-    observer = asyncio.create_task(asyncio.Event().wait())
-    coordinator._task = observer
-    await coordinator.shutdown()
-    assert observer.cancelled()
+    client = types.SimpleNamespace(shutdown=AsyncMock())
+    stream_closed = asyncio.Event()
+    async def status_stream(_client):
+        try:
+            yield {"fixture": 1}, 60
+            await asyncio.Event().wait()
+        finally:
+            stream_closed.set()
+    coordinator = coap.Coordinator(hass, client, "192.0.2.1", {"cached": True})
+    with patch.object(coap, "observe_status", status_stream):
+        await coordinator.async_first_refresh()
+        assert coordinator.last_update_success
+        assert coordinator.status == {"fixture": 1}
+        assert coordinator.last_max_age == 60
+        observer = coordinator._task
+        await coordinator.shutdown()
+    assert observer.cancelled() and stream_closed.is_set()
     client.shutdown.assert_awaited_once()
     print("REAL_HA_COAP_SHUTDOWN_FIXTURE_OK")
 asyncio.run(main())

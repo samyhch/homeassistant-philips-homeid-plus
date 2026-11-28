@@ -1,10 +1,27 @@
 """Actionable setup problems reported through Home Assistant Repairs."""
 
+from time import monotonic
+
 from homeassistant.helpers import issue_registry as ir
 
 from .const import DOMAIN
 
 SETUP_ISSUES = ("auth_expired", "local_unreachable", "integration_conflict", "missing_credentials")
+COAP_SETUP_REPAIR_DELAY = 300
+
+
+def report_coap_setup_failure(hass, entry):
+    """Let HA retry a short startup failure before creating a persistent Repair."""
+    failures = hass.data.setdefault(DOMAIN + "_coap_setup_failures", {})
+    now = monotonic()
+    since = failures.setdefault(entry.entry_id, now)
+    if now - since >= COAP_SETUP_REPAIR_DELAY:
+        report_setup_issue(hass, entry, "local_unreachable")
+
+
+def clear_coap_setup_failure(hass, entry):
+    """A fresh successful setup ends this failure interval."""
+    hass.data.get(DOMAIN + "_coap_setup_failures", {}).pop(entry.entry_id, None)
 
 
 def report_setup_issue(hass, entry, key):
@@ -17,6 +34,7 @@ def report_setup_issue(hass, entry, key):
 
 
 def clear_setup_issues(hass, entry, *, keep_conflict=False):
+    clear_coap_setup_failure(hass, entry)
     for key in SETUP_ISSUES:
         if key == "integration_conflict" and keep_conflict:
             continue

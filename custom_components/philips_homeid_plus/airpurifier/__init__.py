@@ -155,21 +155,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     device_information = DeviceInformation(host=host, mac=mac, model=model, name=name, device_id=device_id)
 
-    # check if we have status data, it will be missing in old entries
-    if CONF_STATUS not in entry.data:
-        _LOGGER.warning("No status data found for model %s, trying to fetch it", model)
-        coordinator = Coordinator(hass, client, host, None)
+    # Cached model data is useful for discovery, but never proves that the
+    # appliance is connected. Bootstrap from the same observation which will
+    # provide future updates; a separate get_status() registers another Observe.
+    coordinator = Coordinator(hass, client, host, entry.data.get(CONF_STATUS))
+    try:
         await coordinator.async_first_refresh()
         status = coordinator.status
+    except BaseException:
+        await coordinator.shutdown()
+        raise
 
-        # update the entry with the status data
-        new_data = {**entry.data}
-        new_data[CONF_STATUS] = status
-        hass.config_entries.async_update_entry(entry, data=new_data)
-
-    else:
-        status = entry.data[CONF_STATUS]
-        coordinator = Coordinator(hass, client, host, status)
+    if CONF_STATUS not in entry.data:
+        hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_STATUS: status})
 
     # store the data in the hass.data
     config_entry_data = ConfigEntryData(
@@ -180,7 +178,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = config_entry_data
 
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except BaseException:
+        await coordinator.shutdown()
+        hass.data[DOMAIN].pop(entry.entry_id, None)
+        raise
 
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
 
