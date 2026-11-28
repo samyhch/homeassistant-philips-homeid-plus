@@ -150,6 +150,10 @@ async def main():
         entity = cls(hass, entry, runtime)
         entity._handle_coordinator_update = Mock()
         assert entity.available
+        coordinator.has_fresh_status = False
+        assert entity.assumed_state
+        coordinator.has_fresh_status = True
+        assert not entity.assumed_state
         coordinator.last_update_success = False
         assert not entity.available
         coordinator.last_update_success = True
@@ -211,4 +215,21 @@ async def main():
     assert observer.cancelled() and stream_closed.is_set()
     client.shutdown.assert_awaited_once()
     print("REAL_HA_COAP_SHUTDOWN_FIXTURE_OK")
+    # A responsive change-only device may remain silent after registration.
+    # Cached controls load as assumed without inventing a status timestamp.
+    async def silent_observer(client):
+        await asyncio.Event().wait()
+        yield ({"never": "sent"}, 60)
+    client = types.SimpleNamespace(shutdown=AsyncMock(), _sync=AsyncMock())
+    coordinator = coap.Coordinator(hass, client, "192.0.2.1", {"cached": 1})
+    with patch.object(coap, "observe_status", silent_observer):
+        await coordinator.async_start()
+        await asyncio.sleep(0)
+        assert coordinator.last_update_success
+        assert not coordinator.has_fresh_status and coordinator.status_stale
+        assert coordinator.last_successful_update is None
+        assert coordinator.last_transport_success is not None
+        await coordinator.shutdown()
+    client.shutdown.assert_awaited_once()
+    print("REAL_HA_QUIET_COAP_CACHED_STARTUP_OK")
 asyncio.run(main())

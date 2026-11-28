@@ -29,6 +29,22 @@ class Message:
         self.opt = SimpleNamespace(observe=None)
 
 
+class CommandClient:
+    """Forward commands as the production translation wrapper does."""
+
+    def __init__(self, client):
+        self._client = client
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    async def set_control_value(self, *args, **kwargs):
+        return await self._client.set_control_value(*args, **kwargs)
+
+    async def set_control_values(self, *args, **kwargs):
+        return await self._client.set_control_values(*args, **kwargs)
+
+
 def fixture_modules():
     modules = {name: ModuleType(name) for name in (
         "aioairctrl", "aiocoap", "homeassistant", "homeassistant.core",
@@ -46,7 +62,7 @@ def fixture_modules():
     modules["homeassistant.core"].callback = lambda callback: callback
     modules["homeassistant.exceptions"].ConfigEntryNotReady = type(
         "ConfigEntryNotReady", (Exception,), {})
-    modules["recovery_fixture.action_errors"].CoAPCommandClient = lambda client: client
+    modules["recovery_fixture.action_errors"].CoAPCommandClient = CommandClient
     return modules
 
 
@@ -62,6 +78,9 @@ class StreamClient:
         self.starts = 0
         self.shutdown = AsyncMock(side_effect=self._shutdown)
         self.get_status = AsyncMock(side_effect=AssertionError("extra observer"))
+        self._sync = AsyncMock()
+        self.set_control_value = AsyncMock(return_value=True)
+        self.set_control_values = AsyncMock(return_value=True)
 
     async def _shutdown(self):
         self.closed = True
@@ -117,7 +136,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.stream_patch.start()
         self.addCleanup(self.stream_patch.stop)
         self.time_patch = patch.multiple(self.module, CREATE_TIMEOUT=.08,
-            FIRST_RESPONSE_TIMEOUT=.08, SHUTDOWN_TIMEOUT=.08,
+            PROBE_TIMEOUT=.08, DEFAULT_MAX_AGE=.01, SHUTDOWN_TIMEOUT=.08,
             FIRST_REFRESH_TIMEOUT=.3, RETRY_BASE_DELAY=.001, RETRY_MAX_DELAY=.005,
             MIN_WATCHDOG_TIMEOUT=.001)
         self.time_patch.start()
@@ -149,11 +168,14 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         remove()
 
     async def test_end_of_stream_recovers_immediately_without_waiting_for_watchdog(self):
+        health = []
+        self.coordinator.async_add_listener(lambda: health.append(self.coordinator.last_update_success))
         await self.healthy(max_age=3600)
         self.first.events.put_nowait(END)
         await asyncio.wait_for(self.second.started.wait(), .5)
-        self.assertFalse(self.coordinator.last_update_success)
-        self.assertIsNotNone(self.coordinator.failure_since)
+        self.assertIn(False, health)
+        self.assertTrue(self.coordinator.last_update_success)
+        self.assertFalse(self.coordinator.has_fresh_status)
         self.assertLess(self.lifecycle.index(("first", "cancel_observe")),
                         self.lifecycle.index(("first", "shutdown")))
         self.assertLess(self.lifecycle.index(("first", "shutdown")),
@@ -165,32 +187,45 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.coordinator.last_exception)
 
     async def test_stream_exception_closes_old_observer_before_replacement(self):
+        health = []
+        self.coordinator.async_add_listener(lambda: health.append(self.coordinator.last_update_success))
         await self.healthy()
         self.first.events.put_nowait(ConnectionError("fixture"))
         await asyncio.wait_for(self.second.started.wait(), .5)
         self.first.shutdown.assert_awaited_once()
         self.assertLess(self.lifecycle.index(("first", "cancel_observe")),
                         self.lifecycle.index(("first", "shutdown")))
-        self.assertFalse(self.coordinator.last_update_success)
+        self.assertIn(False, health)
+        self.assertTrue(self.coordinator.last_update_success)
+        self.assertFalse(self.coordinator.has_fresh_status)
         self.second.push(4)
         await until(lambda: self.coordinator.status == {"value": 4})
         self.assertTrue(self.coordinator.last_update_success)
 
-    async def test_silent_first_response_times_out_and_releases_session(self):
+    async def test_silent_initial_response_preserves_live_client_and_awaits_real_status(self):
         refresh = asyncio.create_task(self.coordinator.async_first_refresh())
-        await asyncio.wait_for(self.second.started.wait(), .5)
-        self.assertFalse(self.coordinator.last_update_success)
-        self.first.shutdown.assert_awaited_once()
-        self.second.push(5)
+        await until(lambda: self.first._sync.await_count > 0, timeout=.2)
+        self.assertTrue(self.coordinator.last_update_success)
+        self.assertFalse(self.coordinator.has_fresh_status)
+        self.assertIsNone(self.coordinator.last_successful_update)
+        self.first.shutdown.assert_not_awaited()
+        self.create.assert_not_awaited()
+        self.first.push(5)
         await asyncio.wait_for(refresh, 1)
         self.assertEqual(self.coordinator.status, {"value": 5})
         self.assertTrue(self.coordinator.last_update_success)
 
-    async def test_advertised_packet_timeout_causes_recovery(self):
+    async def test_quiet_observer_probes_without_hard_reset_or_false_offline(self):
         await self.healthy(max_age=.01)
-        await asyncio.wait_for(self.second.started.wait(), .5)
-        self.assertFalse(self.coordinator.last_update_success)
-        self.first.shutdown.assert_awaited_once()
+        stamp = self.coordinator.last_successful_update
+        await until(lambda: self.first._sync.await_count >= 2, timeout=.2)
+        self.assertTrue(self.coordinator.last_update_success)
+        self.assertFalse(self.coordinator.has_fresh_status)
+        self.assertTrue(self.coordinator.status_stale)
+        self.assertEqual(self.coordinator.last_successful_update, stamp)
+        self.assertIsNotNone(self.coordinator.last_transport_success)
+        self.first.shutdown.assert_not_awaited()
+        self.create.assert_not_awaited()
 
     async def test_repeated_reconnect_requests_are_singleflight_and_preserve_health(self):
         await self.healthy()
@@ -229,7 +264,8 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.second.started.wait(), .5)
         self.assertEqual(calls, 2)
         self.assertEqual(peak, 1)
-        self.assertFalse(self.coordinator.last_update_success)
+        self.assertTrue(self.coordinator.last_update_success)
+        self.assertFalse(self.coordinator.has_fresh_status)
         self.second.push(7)
         await until(lambda: self.coordinator.status == {"value": 7})
         self.assertTrue(self.coordinator.last_update_success)
@@ -294,7 +330,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.coordinator.async_add_listener(good)
         with self.assertLogs(self.module._LOGGER, level="ERROR"):
             await self.healthy()
-        good.assert_called_once()
+        good.assert_called()
         self.assertTrue(self.coordinator.last_update_success)
         self.create.assert_not_awaited()
 
@@ -322,6 +358,8 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.create.assert_not_awaited()
 
     async def test_initial_response_then_eof_does_not_reset_failure_backoff(self):
+        retries = []
+        self.coordinator.async_add_listener(lambda: retries.append(self.coordinator.retry_count))
         third = StreamClient("third", self.lifecycle)
         self.clients.append(third)
         self.module.RETRY_BASE_DELAY = .06
@@ -335,14 +373,150 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(third.started.wait(), .5)
         elapsed = asyncio.get_running_loop().time() - before
         self.assertGreaterEqual(elapsed, .04)
-        self.assertGreaterEqual(self.coordinator.retry_count, 2)
+        self.assertIn(2, retries)
 
-    async def test_deliberate_reconnect_does_not_extend_stale_status_deadline(self):
+    async def test_deliberate_reconnect_does_not_invent_fresh_status(self):
         await self.healthy(max_age=.01)
+        stamp = self.coordinator.last_successful_update
         await self.coordinator.reconnect()
         await asyncio.wait_for(self.second.started.wait(), .5)
         self.assertTrue(self.coordinator.last_update_success)
-        await until(lambda: self.coordinator.last_update_success is False, timeout=.06)
+        self.assertFalse(self.coordinator.has_fresh_status)
+        self.assertEqual(self.coordinator.last_successful_update, stamp)
+
+    async def test_cached_setup_starts_without_waiting_for_event_driven_first_response(self):
+        await asyncio.wait_for(self.coordinator.async_start(), .1)
+        await self.first.started.wait()
+        self.assertTrue(self.coordinator.last_update_success)
+        self.assertFalse(self.coordinator.has_fresh_status)
+        self.assertTrue(self.coordinator.status_stale)
+        self.assertIsNone(self.coordinator.last_successful_update)
+        self.assertEqual(self.coordinator.status, {"value": "cached"})
+
+    async def test_failed_liveness_probe_causes_real_offline_and_serial_reconnect(self):
+        health = []
+        self.coordinator.async_add_listener(lambda: health.append(self.coordinator.last_update_success))
+        self.first._sync.side_effect = ConnectionError("probe failed")
+        await self.healthy(max_age=.01)
+        await asyncio.wait_for(self.second.started.wait(), .2)
+        self.assertIn(False, health)
+        self.first.shutdown.assert_awaited_once()
+        self.assertTrue(self.coordinator.last_update_success)
+        self.assertFalse(self.coordinator.has_fresh_status)
+
+    async def test_packet_during_liveness_probe_retains_existing_observer(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def probe():
+            entered.set()
+            await release.wait()
+
+        self.first._sync.side_effect = probe
+        await self.healthy(max_age=.01)
+        await asyncio.wait_for(entered.wait(), .2)
+        self.first.push(9)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        release.set()
+        await until(lambda: self.coordinator.status == {"value": 9})
+        self.assertEqual(self.first.starts, 1)
+        self.assertTrue(self.coordinator.has_fresh_status)
+        self.first.shutdown.assert_not_awaited()
+        self.create.assert_not_awaited()
+
+    async def test_commands_wait_for_liveness_probe_without_replaying_writes(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def probe():
+            entered.set()
+            await release.wait()
+
+        self.first._sync.side_effect = probe
+        await self.healthy(max_age=.01)
+        await asyncio.wait_for(entered.wait(), .2)
+        command = asyncio.create_task(self.coordinator.client.set_control_value("power", 1))
+        await asyncio.sleep(0)
+        self.first.set_control_value.assert_not_awaited()
+        release.set()
+        self.assertTrue(await asyncio.wait_for(command, .2))
+        self.first.set_control_value.assert_awaited_once_with("power", 1)
+
+    async def test_valid_packet_during_failed_probe_prevents_false_offline(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        health = []
+        self.coordinator.async_add_listener(lambda: health.append(self.coordinator.last_update_success))
+
+        async def probe():
+            entered.set()
+            await release.wait()
+            raise TimeoutError("lost nonce response")
+
+        self.first._sync.side_effect = probe
+        await self.healthy(max_age=.01)
+        await asyncio.wait_for(entered.wait(), .2)
+        self.first.push(9)
+        release.set()
+        await until(lambda: self.coordinator.status == {"value": 9})
+        self.assertTrue(self.coordinator.last_update_success)
+        self.assertTrue(self.coordinator.has_fresh_status)
+        self.assertFalse(self.coordinator.status_stale)
+        self.assertNotIn(False, health)
+        self.assertEqual(self.first.starts, 1)
+        self.first.shutdown.assert_not_awaited()
+        self.create.assert_not_awaited()
+
+    async def test_hung_command_cannot_block_liveness_budget_or_be_replayed(self):
+        entered = asyncio.Event()
+
+        async def command(*args, **kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+        self.first.set_control_value.side_effect = command
+        await self.healthy(max_age=.01)
+        pending = asyncio.create_task(self.coordinator.client.set_control_value("power", 1))
+        try:
+            await asyncio.wait_for(entered.wait(), .2)
+            await asyncio.wait_for(self.second.started.wait(), .5)
+            self.first._sync.assert_not_awaited()
+            self.first.shutdown.assert_awaited_once()
+            self.first.set_control_value.assert_awaited_once_with("power", 1)
+            self.second.set_control_value.assert_not_awaited()
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+
+    async def test_hung_old_generation_cannot_block_new_client_commands_or_probes(self):
+        entered = asyncio.Event()
+
+        async def command(*args, **kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+        self.first.set_control_value.side_effect = command
+        await self.healthy()
+        old_wrapper = self.coordinator.client
+        pending = asyncio.create_task(old_wrapper.set_control_value("power", 1))
+        try:
+            await asyncio.wait_for(entered.wait(), .2)
+            self.first.events.put_nowait(ConnectionError("old generation lost"))
+            await asyncio.wait_for(self.second.started.wait(), .5)
+            self.first.shutdown.assert_awaited_once()
+            self.assertFalse(pending.done(), "old command must still hold its generation's lock")
+            self.second.push(2, .01)
+            await until(lambda: self.coordinator.status == {"value": 2})
+            self.assertTrue(await asyncio.wait_for(
+                self.coordinator.client.set_control_value("power", 0), .2))
+            await until(lambda: self.second._sync.await_count > 0, timeout=.2)
+            self.assertFalse(pending.done(), "new controls must not depend on canceling old writes")
+            self.first.set_control_value.assert_awaited_once_with("power", 1)
+            self.second.set_control_value.assert_awaited_once_with("power", 0)
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
 
 
 class Observation:

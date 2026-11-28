@@ -99,13 +99,22 @@ def track_transport(hass, entry):
                 repair_handle = asyncio.get_running_loop().call_later(
                     LOCAL_REPAIR_DELAY, report_persistent_local_failure
                 )
-            for key in ("reconnect_count", "retry_count", "last_max_age"):
+            for key in ("reconnect_count", "retry_count", "last_max_age", "soft_refresh_count"):
                 value = getattr(coordinator, key, None)
                 if isinstance(value, (int, float)):
                     state[key] = value
+            for key in ("has_fresh_status", "status_stale", "last_transport_success"):
+                value = getattr(coordinator, key, None)
+                if isinstance(value, (bool, str)):
+                    state[key] = value
         if success:
             stamp = getattr(coordinator, "last_successful_update", None)
-            state["last_successful_update"] = stamp or datetime.now(timezone.utc).isoformat()
+            # A CoAP sync is a successful transport check, not a fresh status
+            # packet. Never invent a status timestamp for an assumed value.
+            state["last_successful_update"] = (
+                stamp if state["transport"] == "local_coap"
+                else stamp or datetime.now(timezone.utc).isoformat()
+            )
         for listener in tuple(hass.data.get(DOMAIN + "_transport_listeners", {}).get(entry.entry_id, ())):
             listener()
 

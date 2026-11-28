@@ -155,12 +155,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     device_information = DeviceInformation(host=host, mac=mac, model=model, name=name, device_id=device_id)
 
-    # Cached model data is useful for discovery, but never proves that the
-    # appliance is connected. Bootstrap from the same observation which will
-    # provide future updates; a separate get_status() registers another Observe.
+    # The encrypted sync above confirms transport connectivity. Quiet firmware
+    # can defer its first Observe packet until a value changes, so load cached
+    # entity schema without calling it freshly observed data.
     coordinator = Coordinator(hass, client, host, entry.data.get(CONF_STATUS))
     try:
-        await coordinator.async_first_refresh()
+        if coordinator.status is None:
+            await coordinator.async_first_refresh()
+        else:
+            await coordinator.async_start()
         status = coordinator.status
     except BaseException:
         await coordinator.shutdown()

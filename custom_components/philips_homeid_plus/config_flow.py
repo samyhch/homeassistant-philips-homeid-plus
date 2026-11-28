@@ -389,6 +389,13 @@ class PhilipsHomeIDConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if not str(host).strip():
                 errors[CONF_HOST] = "host"
             else:
+                # Even a read probe registers an Observe stream on these
+                # appliances. Never interrupt an existing entry just to find
+                # out that its effective address is already configured.
+                for configured in self._async_current_entries():
+                    if (configured.data.get("is_airpurifier_coap") and
+                            configured.options.get(CONF_HOST, configured.data.get(CONF_HOST)) == host):
+                        return self.async_abort(reason="already_configured")
                 client = None
                 try:
                     client = await asyncio.wait_for(CoAPClient.create(host), timeout=30)
@@ -407,19 +414,6 @@ class PhilipsHomeIDConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         supported_model = model_family
                     else:
                         return self.async_abort(reason="model_unsupported")
-                    await self.async_set_unique_id(f"airpurifier_{device_id}")
-                    self._abort_if_unique_id_configured(updates={CONF_HOST: host})
-                    return self.async_create_entry(
-                        title=f"{model} {name}",
-                        data={
-                            CONF_HOST: host,
-                            CONF_MODEL: supported_model,
-                            CONF_NAME: name,
-                            CONF_DEVICE_ID: device_id,
-                            CONF_STATUS: status,
-                            "is_airpurifier_coap": True,
-                        },
-                    )
                 except TimeoutError:
                     errors[CONF_HOST] = "connect"
                 except Exception:
@@ -428,6 +422,18 @@ class PhilipsHomeIDConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 finally:
                     if client is not None:
                         await client.shutdown()
+
+                if not errors:
+                    # Let HA's duplicate abort propagate instead of converting
+                    # it into a misleading connection error in the probe catch.
+                    await self.async_set_unique_id(f"airpurifier_{device_id}")
+                    self._abort_if_unique_id_configured(updates={CONF_HOST: host})
+                    return self.async_create_entry(
+                        title=f"{model} {name}",
+                        data={CONF_HOST: host, CONF_MODEL: supported_model,
+                              CONF_NAME: name, CONF_DEVICE_ID: device_id,
+                              CONF_STATUS: status, "is_airpurifier_coap": True},
+                    )
 
         return self.async_show_form(
             step_id="airpurifier_host",
